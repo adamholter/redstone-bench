@@ -14,24 +14,29 @@ import pathlib
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 
 from verify import verify
 
+IS_LINUX = sys.platform.startswith("linux")
+TMP_ROOT = pathlib.Path("/tmp" if IS_LINUX else "/private/tmp")
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MODELS = {"sol62": "gpt-6.2-sol", "astra62": "gpt-6.2-astra",
           "sol": "gpt-6.1-sol", "terra": "gpt-6.1-terra", "astra": "gpt-6-astra", "luna": "gpt-6-luna",
-          "neon": "gemini-4-neon", "carbon": "gemini-4-carbon", "opus55": "claude-opus-5-5", "grok": "grok-4.7",
+          "neon": "gemini-4-neon", "carbon": "gemini-4-carbon", "hydrogen": "gemini-4-hydrogen",
+          "opus55": "claude-opus-5-5", "sonnet55": "claude-sonnet-5-5", "haiku55": "claude-haiku-5-5",
+          "grok": "grok-4.7",
           "wonder-full": "muse-wonder-full-1.0", "wonder": "muse-wonder-1.0", "ember": "muse-ember-1.0",
           "spark13": "muse-spark-1.3", "spark12": "muse-spark-1.2", "glm53": "opencode-go/glm-5.3",
           "dsflash41": "opencode-go/deepseek-v4.1-flash"}
 OPENCODE = {"glm53", "dsflash41"}                    # these run through the opencode CLI (opencode run) on the OpenCode Go subscription
-AGY = {"carbon", "neon"}              # these run through the Antigravity CLI (agy) instead of Codex
-CLAUDE = {"opus55"}                     # these run through the Claude Code CLI (claude) on Max subscription
+AGY = {"carbon", "neon", "hydrogen"}                 # these run through the Antigravity CLI (agy) instead of Codex
+CLAUDE = {"opus55", "sonnet55", "haiku55"}           # these run through the Claude Code CLI (claude) on subscription
 CURSOR = {"grok"}                      # these run through the Cursor CLI (cursor-agent)
 MUSE = {"wonder-full", "wonder", "ember", "spark13", "spark12"}   # these run through the Muse CLI (muse exec)
-AGY_HOMES = pathlib.Path("/private/tmp/rsb-agy-homes")
+AGY_HOMES = TMP_ROOT / "rsb-agy-homes"
 AGY_LINKS = ["antigravity-cli/antigravity-oauth-token", "antigravity-cli/installation_id", "oauth_creds.json",
              "google_accounts.json", "installation_id"]
 # agy has no network-off switch, so the web, browser, MCP and sub-agent tools are denied and every command is audited
@@ -47,12 +52,81 @@ AGY_DENY = ["search_web", "read_url_content", "open_browser_url", "read_browser_
 NETWORK_WORDS = ("curl ", "wget ", "http://", "https://", "pip install", "pip3 install", "git clone", "npm i", "urllib", "requests.")
 
 
+def find_cli(name, *fallbacks):
+    """Resolve a CLI binary across macOS (~/.local/bin, mise) and Linux (/usr/bin, PATH), skipping account dispatchers."""
+    for cand in fallbacks:
+        p = pathlib.Path(cand)
+        if p.exists() and os.access(p, os.X_OK):
+            return p
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d or "agent-accounts/bin" in d:
+            continue
+        p = pathlib.Path(d) / name
+        if p.exists() and os.access(p, os.X_OK):
+            return p
+    return pathlib.Path(name)
+
+
+def bwrap_argv(home, ws, cmd, extra_ro=()):
+    """Linux sandbox via bubblewrap: hides the real HOME, host /tmp, this repo, other runs and other processes."""
+    argv = ["bwrap", "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"]
+    for p in ("/bin", "/sbin", "/lib", "/lib64", "/opt"):
+        if os.path.islink(p):
+            argv += ["--symlink", os.readlink(p), p]
+        elif os.path.isdir(p):
+            argv += ["--ro-bind", p, p]
+    resolv = os.path.realpath("/etc/resolv.conf")
+    if os.path.exists(resolv) and not resolv.startswith(("/etc/", "/usr/")):
+        argv += ["--ro-bind", resolv, resolv]
+    argv += ["--unshare-pid", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp", "--tmpfs", "/home"]
+    for p in extra_ro:
+        ps = str(p)
+        if os.path.exists(ps):
+            argv += ["--ro-bind", ps, ps]
+    argv += ["--bind", str(home), str(home), "--bind", str(ws), str(ws), "--chdir", str(ws), "--die-with-parent", "--"]
+    return argv + list(cmd)
+
+
+def sandbox_wrap(prof, home, ws, cmd, extra_ro=()):
+    if IS_LINUX:
+        return bwrap_argv(home, ws, cmd, extra_ro=extra_ro)
+    return ["sandbox-exec", "-f", str(prof), *cmd]
+
+
+def sandbox_path(cli_bin):
+    """Inside bwrap, keep only system dirs (plus the CLI's own dir if outside /usr) so hidden ~/.local paths don't leak."""
+    if not IS_LINUX:
+        return os.environ["PATH"]
+    dirs = ["/usr/local/bin", "/usr/bin", "/bin"]
+    parent = str(pathlib.Path(cli_bin).resolve().parent)
+    if parent not in dirs and not parent.startswith("/usr/"):
+        dirs.insert(0, parent)
+    return os.pathsep.join(dirs)
+
+
 def agy_setup(tag, ws, links=AGY_LINKS):
-    """A fresh HOME (keeps Adam's Gemini skills and memories out; the Library link avoids a Keychain dialog) and a
-    macOS sandbox profile that hides his home folder, this repo and the other runs' workspaces from the agent."""
+    """A fresh HOME (keeps user skills and memories out; on macOS Library link avoids a Keychain dialog) and a
+    sandbox profile that hides the real home folder, this repo and the other runs' workspaces from the agent."""
     home = AGY_HOMES / tag
     (home / ".gemini/antigravity-cli").mkdir(parents=True, exist_ok=True)
     real = pathlib.Path.home()
+    if IS_LINUX:
+        for f in links:
+            src = real / ".gemini" / f
+            dst = home / ".gemini" / f
+            if src.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                dst.chmod(0o600)
+        tok_dst = home / ".gemini/antigravity-cli/antigravity-oauth-token"
+        if links and not tok_dst.exists() and shutil.which("secret-tool"):
+            r = subprocess.run(["secret-tool", "lookup", "service", "gemini", "username", "antigravity"],
+                               capture_output=True, text=True, timeout=10)
+            if r.returncode == 0 and r.stdout.strip():
+                tok_dst.write_text(r.stdout.strip())
+                tok_dst.chmod(0o600)
+        (home / "tmp").mkdir(exist_ok=True)
+        return home, None
     for rel, src in [("Library", real / "Library")] + [(f".gemini/{f}", real / ".gemini" / f) for f in links]:
         if src.exists() and not (home / rel).is_symlink():
             os.symlink(src, home / rel)
@@ -77,8 +151,9 @@ def agy_setup(tag, ws, links=AGY_LINKS):
 
 def agy_drop(home):
     for rel in ["Library"] + [f".gemini/{f}" for f in AGY_LINKS]:
-        if (home / rel).is_symlink():
-            (home / rel).unlink()
+        p = home / rel
+        if p.is_symlink() or p.is_file():
+            p.unlink(missing_ok=True)
 
 
 def agy_events(d, t):
@@ -159,7 +234,7 @@ def muse_events(d, t):
     return None, None
 
 
-OPENCODE_BIN = pathlib.Path.home() / ".local/share/mise/installs/opencode/latest/node_modules/.bin/opencode"
+OPENCODE_BIN = find_cli("opencode", pathlib.Path.home() / ".local/share/mise/installs/opencode/latest/node_modules/.bin/opencode")
 # opencode has no network-off switch: web, sub-agent, skill and outside-folder tools are denied, every command audited
 OPENCODE_CONFIG = {"$schema": "https://opencode.ai/config.json", "autoupdate": False, "share": "disabled",
                    "mcp": {}, "plugin": [], "instructions": [],
@@ -175,12 +250,13 @@ def opencode_setup(tag, ws):
     home = AGY_HOMES / tag
     shutil.rmtree(home, ignore_errors=True)
     home, prof = agy_setup(tag, ws, links=[])
-    # opencode needs no Keychain, so unlike the shared profile it gets no ~/Library and only the mise installs from
-    # ~/.local (DeepSeek runs went looking for a Minecraft launcher there and ran private servers from its files)
-    (home / "Library").unlink(missing_ok=True)
-    real = pathlib.Path.home()
-    shared = '(subpath "/private/tmp") (subpath "/private/var/folders")'
-    prof.write_text(f'''(version 1)
+    if not IS_LINUX:
+        # opencode needs no Keychain, so unlike the shared profile it gets no ~/Library and only the mise installs from
+        # ~/.local (DeepSeek runs went looking for a Minecraft launcher there and ran private servers from its files)
+        (home / "Library").unlink(missing_ok=True)
+        real = pathlib.Path.home()
+        shared = '(subpath "/private/tmp") (subpath "/private/var/folders")'
+        prof.write_text(f'''(version 1)
 (allow default)
 (deny file-read* (subpath "{real}") {shared})
 (allow file-read-metadata (subpath "{real}") {shared})
@@ -242,8 +318,8 @@ def opencode_events(d, t):
 
 
 def claude_setup(tag, ws):
-    """A fresh HOME under the shared macOS sandbox profile with only minimal non-secret Claude account metadata
-    (no memories, no CLAUDE.md, no project history, no MCP servers); OAuth token comes from macOS Keychain."""
+    """A fresh HOME under the shared sandbox profile with only minimal Claude account metadata (and OAuth
+    credentials file on Linux; macOS uses Keychain). No memories, CLAUDE.md, project history, or MCP servers."""
     home = AGY_HOMES / tag
     shutil.rmtree(home, ignore_errors=True)
     home, prof = agy_setup(tag, ws, links=[])
@@ -253,11 +329,18 @@ def claude_setup(tag, ws):
         cfg = json.loads(src.read_text())
         mini = {k: cfg[k] for k in ("userID", "hasCompletedOnboarding", "lastOnboardingVersion", "oauthAccount") if k in cfg}
         (home / ".claude.json").write_text(json.dumps(mini))
+    if IS_LINUX:
+        creds = pathlib.Path.home() / ".claude/.credentials.json"
+        if creds.exists():
+            dst = home / ".claude/.credentials.json"
+            shutil.copy2(creds, dst)
+            dst.chmod(0o600)
     return home, prof
 
 
 def claude_drop(home):
     (home / ".claude.json").unlink(missing_ok=True)
+    (home / ".claude/.credentials.json").unlink(missing_ok=True)
     agy_drop(home)
 
 
@@ -295,7 +378,7 @@ def claude_events(d, t):
 
 PRIVATE = pathlib.Path.home() / ".cache/redstone-bench"   # 0700, not a shared temp dir
 CODEX_HOME, AGENT_HOME = PRIVATE / "codex-home", PRIVATE / "home"
-WORK = pathlib.Path("/private/tmp/rsb-work")
+WORK = TMP_ROOT / "rsb-work"
 WORK = WORK.resolve() if WORK.exists() else WORK
 
 CLIENT = '''#!/usr/bin/env python3
@@ -682,61 +765,76 @@ def main():
             *[x for f in ("plugins", "apps", "memories", "image_generation") for x in ("--disable", f)],
             "--skip-git-repo-check", "-s", "workspace-write", "--json", "--",
             "Read TASK.md in this folder and do the task."]
+    agy_bin = find_cli("agy", pathlib.Path.home() / ".local/bin/agy")
+    claude_bin = find_cli("claude", pathlib.Path.home() / ".local/bin/claude")
+    cursor_bin = find_cli("cursor-agent", pathlib.Path.home() / ".local/bin/cursor-agent")
+    muse_bin = find_cli("muse", pathlib.Path.home() / ".local/share/mise/installs/muse/latest/muse",
+                        pathlib.Path.home() / ".local/bin/muse")
     if agy:
         home, prof = agy_setup(f"{cfg}__{name}", ws)
-        env = {"PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(home / "tmp"), "TMPPREFIX": str(home / "tmp/zsh"), "LANG": "en_US.UTF-8"}
-        argv = ["sandbox-exec", "-f", str(prof), str(pathlib.Path.home() / ".local/bin/agy"), "-p",
+        env = {"PATH": sandbox_path(agy_bin), "HOME": str(home), "TMPDIR": str(home / "tmp"), "TMPPREFIX": str(home / "tmp/zsh"), "LANG": "en_US.UTF-8"}
+        if IS_LINUX:
+            env["AGY_ACP_FORCE_FILE_STORAGE"] = "1"
+        extra_ro = [agy_bin.parent] if IS_LINUX and str(agy_bin).startswith(str(pathlib.Path.home())) else []
+        argv = sandbox_wrap(prof, home, ws, [str(agy_bin), "-p",
                 "Read TASK.md in this folder and do the task.", "--model", f"{MODELS[a.model]}-{a.effort}", "--effort", a.effort,
                 "--dangerously-skip-permissions", "--disable-slash-commands", "--output-format", "stream-json",
-                "--print-timeout", f"{int(a.minutes * 60) + 120}s", "--settings", json.dumps({"permissions": {"deny": AGY_DENY}})]
+                "--print-timeout", f"{int(a.minutes * 60) + 120}s", "--settings", json.dumps({"permissions": {"deny": AGY_DENY}})],
+                extra_ro=extra_ro)
     if cla:
         # a fresh HOME under the shared sandbox profile with minimal non-secret Claude account metadata,
-        # Keychain OAuth login (no ANTHROPIC_API_KEY), no user settings/memories/MCPs, web & subagent tools denied
+        # Keychain (macOS) or staged credentials file (Linux) OAuth login (no ANTHROPIC_API_KEY), no user settings/memories/MCPs, web & subagent tools denied
         home, prof = claude_setup(f"{cfg}__{name}", ws)
-        env = {"PATH": os.environ["PATH"], "HOME": str(home), "USER": os.environ.get("USER", "adam"),
+        env = {"PATH": sandbox_path(claude_bin), "HOME": str(home), "USER": os.environ.get("USER", "adam"),
                "LOGNAME": os.environ.get("LOGNAME", "adam"), "TMPDIR": str(home / "tmp"),
                "TMPPREFIX": str(home / "tmp/zsh"), "CLAUDE_CODE_TMPDIR": str(home / "tmp"), "LANG": "en_US.UTF-8"}
-        argv = ["sandbox-exec", "-f", str(prof), str(pathlib.Path.home() / ".local/bin/claude"), "-p",
+        extra_ro = [claude_bin.parent] if IS_LINUX and str(claude_bin).startswith(str(pathlib.Path.home())) else []
+        argv = sandbox_wrap(prof, home, ws, [str(claude_bin), "-p",
                 "Read TASK.md in this folder and do the task.", "--model", MODELS[a.model], "--effort", a.effort,
                 "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions",
                 "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config",
-                "--disallowedTools", "WebSearch", "WebFetch", "Agent", "NotebookEdit"]
+                "--disallowedTools", "WebSearch", "WebFetch", "Agent", "NotebookEdit"],
+                extra_ro=extra_ro)
     if cur:
         # a fresh HOME (no Cursor rules, skills or MCP servers; the Library link keeps the keychain sign-in), the same
-        # macOS sandbox profile as agy, Cursor's own sandbox off (it cannot nest), web tools denied, commands audited
+        # sandbox profile as agy, Cursor's own sandbox off (it cannot nest), web tools denied, commands audited
         home, prof = agy_setup(f"{cfg}__{name}", ws, links=[])
         (home / ".cursor").mkdir(exist_ok=True)
         (home / ".cursor/cli-config.json").write_text(json.dumps({"version": 1, "permissions": {
             "allow": ["Shell(*)", "Read(**)", "Write(**)"], "deny": ["WebFetch(*)", "WebSearch(*)", "Mcp(*:*)"]}}))
-        env = {"PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(home / "tmp"), "TMPPREFIX": str(home / "tmp/zsh"), "LANG": "en_US.UTF-8"}
-        argv = ["sandbox-exec", "-f", str(prof), str(pathlib.Path.home() / ".local/bin/cursor-agent"), "-p",
+        env = {"PATH": sandbox_path(cursor_bin), "HOME": str(home), "TMPDIR": str(home / "tmp"), "TMPPREFIX": str(home / "tmp/zsh"), "LANG": "en_US.UTF-8"}
+        extra_ro = [cursor_bin.parent] if IS_LINUX and str(cursor_bin).startswith(str(pathlib.Path.home())) else []
+        argv = sandbox_wrap(prof, home, ws, [str(cursor_bin), "-p",
                 "--model", f"{MODELS[a.model]}-{a.effort}", "--output-format", "stream-json", "--force", "--trust",
-                "--sandbox", "disabled", "--workspace", str(ws), "Read TASK.md in this folder and do the task."]
+                "--sandbox", "disabled", "--workspace", str(ws), "Read TASK.md in this folder and do the task."],
+                extra_ro=extra_ro)
     if mus:
         # a fresh HOME (no user rules, skills, memories or MCP servers) inside the shared sandbox profile; Muse's own
         # sandbox is off because it cannot nest, as with Cursor. Web tools and reminder agents off, commands audited.
         # Contributor mode on: Adam's standing choice for Muse benchmark runs.
         home, prof = muse_setup(f"{cfg}__{name}", ws)
-        env = {"PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(home / "tmp"), "TMPPREFIX": str(home / "tmp/zsh"), "LANG": "en_US.UTF-8"}
-        # a mise shim cannot resolve under the fresh HOME (its config is untrusted there); run the install directly
-        muse_bin = pathlib.Path.home() / ".local/share/mise/installs/muse/latest/muse"
-        muse_bin = muse_bin if muse_bin.exists() else pathlib.Path.home() / ".local/bin/muse"
-        argv = ["sandbox-exec", "-f", str(prof), str(muse_bin), "exec", "--json", "--workspace", str(ws), "--model", MODELS[a.model], "--effort", a.effort,
+        env = {"PATH": sandbox_path(muse_bin), "HOME": str(home), "TMPDIR": str(home / "tmp"), "TMPPREFIX": str(home / "tmp/zsh"), "LANG": "en_US.UTF-8"}
+        extra_ro = [muse_bin.parent] if IS_LINUX and str(muse_bin).startswith(str(pathlib.Path.home())) else []
+        argv = sandbox_wrap(prof, home, ws, [str(muse_bin), "exec", "--json", "--workspace", str(ws), "--model", MODELS[a.model], "--effort", a.effort,
                 "--trust-workspace", "--disable-approval", "--disable-request-user-input", "--disable-web-tools",
                 "--disable-reminders", "--no-foreign-personal-context", "--contributor-mode", "on",
-                "--disable-sandbox", "Read TASK.md in this folder and do the task."]
+                "--disable-sandbox", "Read TASK.md in this folder and do the task."],
+                extra_ro=extra_ro)
     if oc:
         # a fresh HOME (no user config, AGENTS.md, skills, plugins or MCP servers) inside the shared sandbox profile;
         # a private server (--standalone), not the user's background service. Web, sub-agent and skill tools and any
         # path outside the workspace are denied in the inline config, and every command is audited.
         home, prof = opencode_setup(f"{cfg}__{name}", ws)
-        env = {"PATH": os.environ["PATH"], "HOME": str(home), "SHELL": "/bin/zsh", "TMPDIR": str(home / "tmp"),
+        shell_bin = "/bin/zsh" if pathlib.Path("/bin/zsh").exists() else "/bin/bash"
+        env = {"PATH": sandbox_path(OPENCODE_BIN), "HOME": str(home), "SHELL": shell_bin, "TMPDIR": str(home / "tmp"),
                "TMPPREFIX": str(home / "tmp/zsh"), "LANG": "en_US.UTF-8",
                "OPENCODE_CONFIG_CONTENT": json.dumps(OPENCODE_CONFIG), "OPENCODE_DISABLE_AUTOUPDATE": "1",
                "OPENCODE_DISABLE_CLAUDE_CODE": "1", "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
                "OPENCODE_DISABLE_MODELS_FETCH": "1"}
-        argv = ["sandbox-exec", "-f", str(prof), str(OPENCODE_BIN), "run", "--standalone", "--format", "json",
-                "--archived", "--auto", "-m", f"{MODELS[a.model]}#{a.effort}", "Read TASK.md in this folder and do the task."]
+        extra_ro = [OPENCODE_BIN.parent] if IS_LINUX and str(OPENCODE_BIN).startswith(str(pathlib.Path.home())) else []
+        argv = sandbox_wrap(prof, home, ws, [str(OPENCODE_BIN), "run", "--standalone", "--format", "json",
+                "--archived", "--auto", "-m", f"{MODELS[a.model]}#{a.effort}", "Read TASK.md in this folder and do the task."],
+                extra_ro=extra_ro)
     t0, started = time.time(), time.strftime("%Y-%m-%dT%H:%M:%S%z")
     threading.Thread(target=serve, daemon=True).start()
     def pump(proc):
@@ -788,6 +886,8 @@ def main():
             claude_drop(home)
         elif oc:
             opencode_drop(home)
+        elif sx:
+            agy_drop(home)
         raise
     (out / "codex.pid").write_text(str(proc.pid))
     pumper = threading.Thread(target=pump, args=(proc,), daemon=True)
@@ -835,7 +935,7 @@ def main():
                     # Muse's stream carries no tool arguments, so scan the output head too: a file tool's
                     # output names the path it read, and Muse tools can read outside the workspace
                     hay = c + " " + x["output"].replace(str(ws), ".").replace(str(home), "$HOME")[:1000]
-                if any(w in hay for w in ("/Users/", "~/", "redstone-bench", "redstonepedia", "rsb-work", "rsb-agy", "/tmp/",
+                if any(w in hay for w in ("/Users/", "/home/", "~/", "redstone-bench", "redstonepedia", "rsb-work", "rsb-agy", "/tmp/",
                                           "/var/folders", "baselines/", "seeds/", ".rcon_password", "/runs/") + NETWORK_WORDS):
                     outside.append(c[:300])
             continue
@@ -847,7 +947,7 @@ def main():
         if d.get("type") == "item.completed" and item.get("type") == "command_execution":
             commands += 1
             c = str(item.get("command", "")).replace(str(ws), ".")
-            if any(x in c for x in ("/Users/", "~/", ".codex", "redstone-bench", "redstonepedia", "/tmp/", "/var/folders")):
+            if any(x in c for x in ("/Users/", "/home/", "~/", ".codex", "redstone-bench", "redstonepedia", "/tmp/", "/var/folders")):
                 outside.append(c[:300])
     (out / "timeline.json").write_text(json.dumps(state["timeline"]))
     if mus:
@@ -895,9 +995,9 @@ def main():
               "beat_seed": bool(seed and best and key(best) < key(seed)),
               "attempt_log": log, "usage": usage, "shell_commands": commands, "cli_errors": state["errors"][-5:], "commands_touching_outside": outside,
               "final_message": final[-2000:],
-              "harness": {"cli": "agy " + sh(str(pathlib.Path.home() / ".local/bin/agy"), "--version") if agy else
-                          "claude " + sh(str(pathlib.Path.home() / ".local/bin/claude"), "--version") if cla else
-                          "cursor-agent " + sh(str(pathlib.Path.home() / ".local/bin/cursor-agent"), "--version") if cur else
+              "harness": {"cli": "agy " + sh(str(agy_bin), "--version") if agy else
+                          "claude " + sh(str(claude_bin), "--version") if cla else
+                          "cursor-agent " + sh(str(cursor_bin), "--version") if cur else
                           "opencode " + sh(str(OPENCODE_BIN), "--version") if oc else
                           sh(str(muse_bin), "--version") if mus else sh("codex", "--version"), "git": sh("git", "rev-parse", "--short", "HEAD"),
                           "git_dirty": bool(sh("git", "status", "--porcelain", "bench", "tasks")), "minecraft": "26.3 vanilla"}}
